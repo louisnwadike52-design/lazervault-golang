@@ -35,6 +35,18 @@ func (p *AccountsServiceProxy) GetAccounts(ctx context.Context, req *accountspb.
 // so an RPC that exists in the proto but is missing here COMPILES and then
 // returns Unimplemented at runtime. The only symptom is the feature quietly
 // not working against a service that implements it correctly.
+// SetLockFundsMaturityAction lets a holder choose what happens to a PiggyVault
+// plan at maturity (pay out, or roll over).
+//
+// It was declared on AccountsService and served by accounts-service, but had
+// no forwarder here — so every call from the app reached the gateway and
+// returned Unimplemented. Caught by TestAccountsProxyForwardsEveryClientRPC,
+// which exists precisely because a missing forwarder is invisible until a
+// customer taps the control.
+func (p *AccountsServiceProxy) SetLockFundsMaturityAction(ctx context.Context, req *accountspb.SetLockFundsMaturityActionRequest) (*accountspb.SetLockFundsMaturityActionResponse, error) {
+	return p.client.SetLockFundsMaturityAction(forwardContext(ctx), req)
+}
+
 func (p *AccountsServiceProxy) GetMyAccountHolds(ctx context.Context, req *accountspb.GetMyAccountHoldsRequest) (*accountspb.GetMyAccountHoldsResponse, error) {
 	return p.client.GetMyAccountHolds(forwardContext(ctx), req)
 }

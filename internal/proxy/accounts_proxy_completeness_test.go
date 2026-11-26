@@ -126,6 +126,19 @@ var internalMoneyRPCs = map[string]bool{
 	"GetLedgerEntriesByReference":   true,
 	"GetTotalLedgerBalance":         true,
 	"LookupTransactionByReference":  true,
+	// PayRewardFromAllocation spends a reward out of its FUNDED allocation
+	// wallet — the one path by which a bonus reaches a customer, and the one
+	// that guarantees a reward is never minted.
+	//
+	// Service-to-service by construction: its own doc says it is "the only
+	// way another service pays a reward", and the single caller outside
+	// accounts-service is referral-service, over its own gRPC client rather
+	// than through this gateway.
+	//
+	// Forwarding it would let a client pay itself a bonus — the same class of
+	// hole as a public CreditBalance, with the extra twist that it would
+	// drain an allocation other customers are owed from.
+	"PayRewardFromAllocation": true,
 	// PromoteForeignVirtualAccount stamps an account number, bank and routing
 	// details from a provider webhook. Only banking-service calls it, after
 	// verifying Fincra's HMAC, and accounts-service HMAC-gates it alongside the

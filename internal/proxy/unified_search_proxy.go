@@ -397,41 +397,99 @@ func (p *UnifiedSearchProxy) HandleUnifiedSearch(c *gin.Context) {
 	})
 }
 
-// enrichUsernames fills in the LazerVault @handle for saved INTERNAL recipients
-// that don't carry one (the recipient row stores no username). It resolves each
-// by searching the directory for the recipient's name and matching the internal
-// user id. Bounded to maxEnrich lookups so an alias query can't fan out.
+// enrichUsernames fills in the LazerVault @handle for saved INTERNAL
+// recipients that don't carry one (the recipient row stores no username).
+//
+// ONE BULK LOOKUP, MATCHED BY ID.
+//
+// This used to issue up to twelve directory NAME searches — originally
+// sequential, later concurrent — on the hot path of every recipient search,
+// to fill in a cosmetic handle. Each is a trigram scan over the whole user
+// table, so at platform scale twelve of them cost twelve scans whether or not
+// they overlap in time; concurrency only hid the latency.
+//
+// Matching by NAME was also wrong, not merely slow. Two people share a name
+// and the loop took whichever row happened to carry the right id; and a holder
+// who has opted out of search does not come back from a name query at all, so
+// their @handle silently stopped appearing to payers who had already saved
+// them. GetUsersDisplayByIds resolves every id in one `id IN (...)` query,
+// matches on the id itself, and is deliberately unfiltered — drawing the name
+// of someone the payer has ALREADY saved is not choosing a payee.
+//
+// Still bounded to maxEnrich: the cap is now about response size rather than
+// query count, but an unbounded id list crossing a service boundary is still
+// a fan-out waiting to happen.
 func (p *UnifiedSearchProxy) enrichUsernames(ctx context.Context, items []unifiedResultItem) {
 	const maxEnrich = 12
-	done := 0
+
+	idx := make([]int, 0, maxEnrich)
+	ids := make([]string, 0, maxEnrich)
 	for i := range items {
-		if done >= maxEnrich {
-			return
+		if len(idx) >= maxEnrich {
+			break
 		}
 		it := &items[i]
 		if it.Source != "saved" || !it.IsLazervault || it.UserID == "" ||
-			it.Username != "" || strings.TrimSpace(it.Name) == "" {
+			it.Username != "" {
 			continue
 		}
-		done++
-		gr, err := p.authClient.SearchUsers(ctx, &pb.UserSearchRequest{
-			Query: it.Name, Limit: 10,
-		})
-		if err != nil || gr == nil {
+		// The NAME is no longer required — it was only ever the query. A saved
+		// recipient with an id and no name is exactly the row this is most
+		// worth running for.
+		idx = append(idx, i)
+		ids = append(ids, it.UserID)
+	}
+	if len(ids) == 0 {
+		return
+	}
+
+	// THE SERVICE NAME IS ASSERTED HERE, not relayed.
+	//
+	// auth-service gates this RPC on `x-service-name` being on its own
+	// allow-list. outgoingCtx builds metadata from scratch — it never copies
+	// inbound headers — so the only way that header exists on this call is
+	// because this line puts it there, which is what stops a client-supplied
+	// value from ever reaching the check. The same shape group-accounts-service
+	// uses, and the reason auth's allow-list names services rather than
+	// gateways in general.
+	md, _ := metadata.FromOutgoingContext(ctx)
+	md = md.Copy()
+	md.Set("x-service-name", "core-gateway")
+	resp, err := p.authClient.GetUsersDisplayByIds(
+		metadata.NewOutgoingContext(ctx, md),
+		&pb.GetUsersDisplayByIdsRequest{UserIds: ids})
+	if err != nil || resp == nil {
+		// Enrichment is cosmetic. A failure leaves the rows exactly as the
+		// recipient table has them, which is what they looked like before any
+		// of this existed.
+		return
+	}
+
+	byID := make(map[string]*pb.UserDisplayInfo, len(resp.GetUsers()))
+	for _, u := range resp.GetUsers() {
+		if u.GetUserId() != "" {
+			byID[u.GetUserId()] = u
+		}
+	}
+
+	for _, i := range idx {
+		it := &items[i]
+		u, ok := byID[it.UserID]
+		if !ok {
+			// An id with no user behind it is normal: a saved-recipient row can
+			// outlive the account it names.
 			continue
 		}
-		for _, u := range gr.GetUsers() {
-			if u.GetUserId() == it.UserID {
-				it.Username = u.GetUsername()
-				if it.ProfilePicture == "" {
-					it.ProfilePicture = u.GetProfilePicture()
-				}
-				if it.PrimaryAccountID == "" {
-					it.PrimaryAccountID = u.GetPrimaryAccountId()
-				}
-				break
-			}
+		if it.Username == "" {
+			it.Username = u.GetUsername()
 		}
+		if it.ProfilePicture == "" {
+			it.ProfilePicture = u.GetProfilePicture()
+		}
+		// NOTE: primary_account_id is deliberately NOT carried by
+		// UserDisplayInfo — it is a money identifier, and that message exists
+		// to draw a person. The saved-recipient row already carries the
+		// account it was saved against, which is the one the payer chose.
 	}
 }
 

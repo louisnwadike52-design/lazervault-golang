@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	pb "lazervaultGo/pb"
@@ -87,14 +88,41 @@ func (p *UserServiceProxy) UpdateUserProfile(ctx context.Context, req *pb.Update
 		return nil, status.Error(codes.Unauthenticated, "authentication required")
 	}
 
+	// An identity field moving is worth a line even on the happy path: auth
+	// decides whether to allow it, and when someone later asks why a date of
+	// birth changed, "the customer asked, through this proxy, at this time" is
+	// the answer. The value itself is NOT logged — it is personal data and auth
+	// already records the before/after where the decision is made.
+	if strings.TrimSpace(req.DateOfBirth) != "" {
+		log.Printf("[UserProxy] forwarding a date-of-birth correction for %s", userID)
+	}
+	// Same reasoning, same shape: an identity field moving is worth a line.
+	// The FLAG is logged, not the value — the flag is what decides whether
+	// anything happens at all, and "was it even asked for" is the question
+	// when a middle name turns out to be missing.
+	if req.UpdateMiddleName {
+		log.Printf("[UserProxy] forwarding a middle-name change for %s (clearing=%t)",
+			userID, strings.TrimSpace(req.MiddleName) == "")
+	}
+
 	// Call Auth Service UpdateProfile
 	authResp, err := p.authClient.UpdateProfile(forwardContext(ctx), &pb.UpdateProfileRequest{
-		UserId:         userID,
-		FirstName:      req.FirstName,
-		LastName:       req.LastName,
-		Username:       req.Username,
-		Phone:          req.PhoneNumber,
-		ProfilePicture: req.ProfilePicture,
+		UserId:    userID,
+		FirstName: req.FirstName,
+		LastName:  req.LastName,
+		// Forwarded verbatim, like the date of birth below. auth-service owns
+		// the decision about whether a verified holder may change it; dropping
+		// it here is how a field that exists in the app, the proto and the
+		// database still does nothing.
+		MiddleName: req.MiddleName,
+		// The flag travels with it, same as UpdateAddress. Forwarding the value
+		// without the flag would mean auth never applies it; forwarding the
+		// flag without the client setting it would mean every save clears a
+		// middle name. Both halves or neither.
+		UpdateMiddleName: req.UpdateMiddleName,
+		Username:         req.Username,
+		Phone:            req.PhoneNumber,
+		ProfilePicture:   req.ProfilePicture,
 		// Forwarded verbatim, flag included. auth-service applies the six
 		// fields only when UpdateAddress is set, so a client that knows
 		// nothing about addresses cannot clear one by saving a new name.
@@ -105,6 +133,11 @@ func (p *UserServiceProxy) UpdateUserProfile(ctx context.Context, req *pb.Update
 		AddressPostalCode: req.AddressPostalCode,
 		AddressCountry:    req.AddressCountry,
 		UpdateAddress:     req.UpdateAddress,
+		// Forwarded verbatim. auth-service decides whether it may be applied —
+		// it refuses once the identity has been verified — so this proxy must
+		// not second-guess it, and must not drop it either: dropping it is how
+		// a field that exists everywhere still does nothing.
+		DateOfBirth: req.DateOfBirth,
 	})
 	if err != nil {
 		return nil, err
@@ -139,10 +172,14 @@ func authUserToCommonUser(au *pb.User) *pb.CommonUser {
 	}
 
 	return &pb.CommonUser{
-		Id:          userID,
-		UserId:      au.Id,
-		FirstName:   au.FirstName,
-		LastName:    au.LastName,
+		Id:        userID,
+		UserId:    au.Id,
+		FirstName: au.FirstName,
+		LastName:  au.LastName,
+		// Carried back so a client can prefill a name editor with what is
+		// actually stored — after verification this is the REGISTRY's middle
+		// name, which is the one worth checking.
+		MiddleName:  au.MiddleName,
 		Email:       au.Email,
 		PhoneNumber: au.Phone,
 		Username:    au.Username,

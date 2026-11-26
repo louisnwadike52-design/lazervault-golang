@@ -931,6 +931,23 @@ service AuthService {
   }
 
   // Search users for transfers / invites (unified: username, name, email, phone)
+  // BULK DISPLAY LOOKUP — one `id IN (...)` query, matched by ID.
+  //
+  // Mirrored from auth-service's auth.proto (its own comment carries the full
+  // reasoning). Added to THIS copy on 2026-11-18 because unified_search_proxy
+  // was resolving saved recipients' @handles with up to twelve concurrent
+  // NAME searches — twelve trigram scans on the hot path of every recipient
+  // search, to fill in a cosmetic handle.
+  //
+  // Matching by name was also wrong, not merely slow: it silently stopped
+  // working for anyone who opted out of search, because a hidden holder does
+  // not come back from a name query. This RPC is deliberately unfiltered —
+  // rendering the name of someone the payer has ALREADY saved is not choosing
+  // a payee.
+  //
+  // No HTTP annotation: service-to-service only, never routed to the edge.
+  rpc GetUsersDisplayByIds(GetUsersDisplayByIdsRequest) returns (GetUsersDisplayByIdsResponse) {}
+
   rpc SearchUsers(UserSearchRequest) returns (UserSearchResponse) {
     option (google.api.http) = {
       get: "/api/v1/auth/search/users"
@@ -1317,6 +1334,20 @@ message SignupRequest {
   // Kept for backward compatibility during migration.
   string country_code = 15 [deprecated = true];  // ISO country code (e.g., "NG" for Nigeria)
   string currency_code = 16 [deprecated = true]; // ISO currency code (e.g., "NGN" for Naira)
+
+  // OPTIONAL middle name, at the SAME NUMBER auth-service uses (17).
+  //
+  // It was added to auth-service's SignupRequest and never mirrored here,
+  // while the app — which generates its Dart from THIS file — had already been
+  // changed to send it. So the app did not compile against its own generated
+  // code, and every build since relied on a Dart file regenerated from
+  // somewhere else and left uncommitted. Regenerating from this copy silently
+  // removed the field and broke the build, twice, before anyone read the
+  // error.
+  //
+  // The number is the wire format: it must match auth-service exactly or the
+  // gateway forwards a middle name into whatever field 17 means there.
+  string middle_name = 17;
 }
 
 message SignupResponse {
@@ -1356,7 +1387,35 @@ message LoginResponse {
   string step_up_token = 10;
   string step_up_method = 11;
   string step_up_destination = 12;
+
+  // THE OTHER CHANNEL, WHEN THERE IS A USABLE ONE.
+  //
+  // Email is the default for step-up; a user who cannot reach their inbox
+  // needs the phone instead. The app must be TOLD whether that is possible
+  // rather than discovering it from a refusal — offering a switch that then
+  // fails is worse than not offering it, and the client cannot know whether
+  // the account has a phone or whether SMS can deliver right now.
+  //
+  // Empty when there is no alternate: no second contact on the account, or
+  // the provider for it is down.
+  string step_up_alt_method = 16;      // "email" | "sms" | ""
+  string step_up_alt_destination = 17; // masked, for the switch affordance
   string two_factor_method = 13;
+
+  // MIRRORED FROM auth-service AT THE SAME NUMBERS (14, 15), which had both
+  // and this copy had neither — while the app, which generates its Dart from
+  // THIS file, already read both.
+  //
+  // Seconds the step-up OTP remains valid. The app drives its countdown from
+  // this rather than a mirrored constant: the two used to be separate numbers
+  // that only agreed by hand, so changing the server TTL silently left the app
+  // counting down from the old one.
+  int64 step_up_expires_in = 14;
+  // Stable reason for a failed step-up verify, so the app branches on a
+  // contract instead of matching on prose. One of: STEP_UP_UNAVAILABLE,
+  // STEP_UP_SESSION_EXPIRED, OTP_EXPIRED, OTP_USED, OTP_ATTEMPTS_EXCEEDED,
+  // OTP_INCORRECT. Empty on success and on unclassified failures.
+  string error_code = 15;
 }
 
 message LoginData {
@@ -1426,6 +1485,11 @@ message SignupWithPhoneRequest {
   string device_id = 11;
   string device_name = 12;
   string date_of_birth = 13;  // OPTIONAL ISO 8601 date (YYYY-MM-DD)
+
+  // OPTIONAL middle name, at the SAME NUMBER auth-service uses (14).
+  // Mirrored here for the same reason as SignupRequest.middle_name above —
+  // the app generates its Dart from this file and already sends one.
+  string middle_name = 14;
 }
 
 message LoginWithPhonePasscodeRequest {
@@ -1436,8 +1500,17 @@ message LoginWithPhonePasscodeRequest {
 }
 
 message RequestPasscodeResetRequest {
-  string phone = 1;        // E.164 (e.g. +2348012345678)
+  // The identifier the user typed: an E.164 phone OR an email address. Named
+  // `phone` for wire compatibility with the builds that only ever sent one.
+  string phone = 1;
   string country_code = 2; // ISO country (e.g. "NG")
+  // Where to DELIVER the code: "sms" | "email".
+  //
+  // Empty means INFER from `phone` — an email-shaped identifier delivers by
+  // email. Older app builds send nothing, so the inference is what keeps them
+  // working, and it is also what stops the server mailing a code to a phone
+  // the user never typed.
+  string delivery_channel = 3;
 }
 
 message RequestPasscodeResetResponse {
@@ -1445,6 +1518,11 @@ message RequestPasscodeResetResponse {
   string msg = 2;
   int64 expires_in = 3;
   int32 resend_after_seconds = 4;
+  // The channel the code was ACTUALLY sent on ("sms" | "email") and a masked
+  // destination, so the verification screen can name where to look instead of
+  // telling every user to check their phone.
+  string delivery_channel = 5;
+  string delivery_destination_masked = 6;
 }
 
 message ResetPasscodeWithOTPRequest {
@@ -1581,6 +1659,20 @@ message ResendPhoneVerificationRequest {
 message ResendPhoneVerificationResponse {
   string message = 1;
   bool success = 2;
+  // SECONDS THE NEW CODE IS GOOD FOR, from the server's own clock.
+  //
+  // The service has always computed this and the handler always discarded it
+  // — there was a comment saying so and an `_ = verificationDetails` doing it.
+  // So the app had no lifetime to show after a resend, and its countdown
+  // either vanished or, worse, substituted a guess: a screen counting down
+  // from ten minutes against a server TTL of two is a confident timer that is
+  // wrong, and the customer trusts it right up to the moment the code dies
+  // early.
+  //
+  // Zero still means "not stated" and the app renders no countdown rather
+  // than one starting at nought — OtpExpiryCountdown fires onExpired at zero,
+  // which would mark a freshly-sent code expired the instant it arrives.
+  int64 expires_in = 3;
 }
 
 // ===== Password Reset =====
@@ -1738,7 +1830,12 @@ message GetLoginHistoryResponse {
 }
 
 message ResendLoginOtpRequest {
-  string step_up_token = 1; // from LoginResponse.step_up_token
+  string step_up_token = 1;
+  // WHICH CHANNEL TO RESEND ON. "" (the default, and what older builds send)
+  // keeps the channel the challenge was issued on, so this is additive.
+  // A request for a channel the account cannot be reached on, or that cannot
+  // deliver right now, is REFUSED rather than silently falling back.
+  string method = 2; // from LoginResponse.step_up_token
 }
 
 message SkipLoginOtpRequest {
@@ -1793,6 +1890,47 @@ message UpdateProfileRequest {
   // did not touch the address — and every existing caller (which sends none
   // of these) would wipe the stored address on its next profile edit.
   bool update_address = 13;
+
+  // Date of birth, ISO 8601 (YYYY-MM-DD). Empty means "not touched" — proto3
+  // cannot distinguish an unset string from a deliberate blank, and every
+  // existing caller sends none of this, so empty MUST be a no-op or the next
+  // name change would wipe a stored date.
+  //
+  // WHO MAY SET IT. A date of birth is an identity field, not a preference:
+  // once it has been corroborated against NIBSS or NIMC, letting the holder
+  // edit it is letting them drift away from the record they were verified
+  // against. auth-service therefore accepts this ONLY while the account is
+  // still unverified, which is the same rule the name already follows. After
+  // verification it is a support correction, deliberately.
+  //
+  // WHY IT EXISTS AT ALL. The date of birth we hold was typed at signup and is
+  // the one field a customer could not correct anywhere in the app. When it
+  // disagreed with the registry, BVN verification refused on the last screen of
+  // onboarding and the only route offered was a support ticket — on 2026-11-10
+  // that stranded a customer who knew his own birthday perfectly well.
+  string date_of_birth = 14;
+
+  // OPTIONAL middle name, forwarded verbatim from the user-service proxy.
+  // auth-service decides whether it may be applied (it refuses once the
+  // identity is verified), so this must neither second-guess it nor drop
+  // it — dropping it is how a field that exists everywhere still does
+  // nothing.
+  string middle_name = 15;
+
+  // Companion flag for middle_name, exactly as update_address guards the
+  // six address fields.
+  //
+  // WHY IT IS REQUIRED. proto3 cannot tell an unset string from an empty
+  // one, and an empty middle name is a LEGITIMATE value — most people
+  // have none, so "" has to be able to clear it. Without this flag every
+  // client that knows nothing about middle names — the profile screen,
+  // the KYC name editor, every installed build — would silently erase a
+  // middle name on any unrelated save, because it sends "" for a field
+  // it has never heard of.
+  //
+  // So: the value applies ONLY when this is true. Absent means leave it
+  // alone; true with an empty string means clear it.
+  bool update_middle_name = 16;
 }
 
 message UpdateProfileResponse {
@@ -2154,6 +2292,36 @@ message User {
   string address_state = 31;
   string address_postal_code = 32;
   string address_country = 33;
+
+  // OPTIONAL middle name. Mirrors auth-service's auth.proto at the SAME
+  // field number — these two files are separate copies of one wire
+  // contract, and a number that disagrees decodes as a different field.
+  string middle_name = 34;
+
+  // TRUE while an ADMIN-SET login credential is still in force.
+  //
+  // Mirrors auth-service's own field at the SAME NUMBER (35). The two copies
+  // are maintained by hand and the wire format is the number, so a field that
+  // drifts between them is silently decoded as something else — which is why
+  // this is appended here the moment it was appended there, rather than when
+  // a client first needs it.
+  //
+  // The app reads it to force a holder whose credential an admin chose to
+  // replace it before anything else. Carried on the USER rather than only in
+  // the login response, because most of the ways a session begins are not a
+  // login — biometric unlock, a warm start, a token refresh — and a
+  // login-only flag would be bypassed by all of them.
+  bool must_change_credentials = 35;
+
+  // Whether THIS account can receive an SMS code right now.
+  //
+  // Mirrors auth-service's own field at the SAME NUMBER (36) — these two files
+  // are separate copies of one wire contract and a number that drifts decodes
+  // as a different field. The full reasoning lives there; in short, SMS
+  // availability became per-account when the provider's OTP route stopped
+  // delivering, and the app cannot resolve it itself without publishing the
+  // whitelist to every handset.
+  bool sms_available = 36;
 }
 
 // ===== Signup Progress Tracking =====
@@ -2741,4 +2909,33 @@ message AdminGenerateTokenByPhoneResponse {
   bool user_found = 10;       // False if phone not found in system
   string first_name = 11;     // User's first name for personalized greeting
   string last_name = 12;      // User's last name
+}
+
+// Bulk display lookup request. Ids that do not exist are simply absent from
+// the response — a missing user is not an error, because a saved-recipient row
+// can outlive the account it names and the list must still render.
+//
+// FIELD NUMBERS AND NAMES MATCH auth-service's copy EXACTLY. The two are
+// separate files compiled into separate binaries that talk to each other; a
+// field number that differs decodes as silence, with nothing erroring.
+message GetUsersDisplayByIdsRequest {
+  repeated string user_ids = 1;   // Max 200 per call; extras are ignored
+}
+
+// Strictly what is needed to draw a person. Deliberately carries NO email,
+// phone, date of birth, BVN, NIN or account id: this response crosses a
+// service boundary for a display concern, so anything more would be a
+// standing invitation to use it as a general user feed.
+message UserDisplayInfo {
+  string user_id = 1;
+  string username = 2;            // LazerTag username
+  string first_name = 3;
+  string last_name = 4;
+  string profile_picture = 5;     // Storage-service public URL; "" means none
+}
+
+message GetUsersDisplayByIdsResponse {
+  bool success = 1;
+  string msg = 2;
+  repeated UserDisplayInfo users = 3;
 }

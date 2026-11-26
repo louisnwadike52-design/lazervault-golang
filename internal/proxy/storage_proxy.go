@@ -5,19 +5,19 @@
 //
 // Endpoints:
 //
-//   POST /api/v1/profile-picture/upload-url   (JWT-protected)
-//     body: { "filename": "selfie.jpg", "content_type": "image/jpeg" }
-//     resp: { "upload_url": "...", "public_url": "...", "key": "...", "expires_at": "..." }
+//	POST /api/v1/profile-picture/upload-url   (JWT-protected)
+//	  body: { "filename": "selfie.jpg", "content_type": "image/jpeg" }
+//	  resp: { "upload_url": "...", "public_url": "...", "key": "...", "expires_at": "..." }
 //
-//     Storage key locked server-side to:
-//       users/<user_id>/profile-<uuid>.<ext>
+//	  Storage key locked server-side to:
+//	    users/<user_id>/profile-<uuid>.<ext>
 //
-//   POST /api/v1/bank-scan/upload-url         (JWT-protected)
-//     body: { "filename": "scan.jpg", "content_type": "image/jpeg" }
-//     resp: { "upload_url": "...", "public_url": "...", "key": "...", "expires_at": "..." }
+//	POST /api/v1/bank-scan/upload-url         (JWT-protected)
+//	  body: { "filename": "scan.jpg", "content_type": "image/jpeg" }
+//	  resp: { "upload_url": "...", "public_url": "...", "key": "...", "expires_at": "..." }
 //
-//     Storage key locked server-side to:
-//       users/<user_id>/bank-scans/<uuid>.<ext>
+//	  Storage key locked server-side to:
+//	    users/<user_id>/bank-scans/<uuid>.<ext>
 //
 // Same allow-list of image MIMEs (jpg/png/webp/heic/gif) — bank-scan
 // reuses the profile-picture pipeline because the threat surface is
@@ -240,6 +240,22 @@ func (p *StorageProxy) HandleEscrowUploadURL(c *gin.Context) {
 // alone grants nothing.
 func (p *StorageProxy) HandleGroupAvatarUploadURL(c *gin.Context) {
 	p.handleScopedUploadURL(c, "group-avatar")
+}
+
+// HandleEventFlyerUploadURL handles POST /api/v1/event-flyer/upload-url.
+//
+// Holds the ONE hero image a ticketed event is advertised with. Images only
+// (the profile-picture allow-list), scoped to the uploading user — the event
+// it ends up on is decided by financial-products when the resulting public URL
+// is submitted with the event, so an upload alone grants nothing and cannot
+// attach a flyer to somebody else's event.
+//
+// EVERY UPLOAD GETS A FRESH KEY (the uuid above), which matters more here than
+// elsewhere: object GETs are unauthenticated and edge-cached for hours, so
+// overwriting a key would serve the old flyer from the cache long after the
+// organiser replaced it.
+func (p *StorageProxy) HandleEventFlyerUploadURL(c *gin.Context) {
+	p.handleScopedUploadURL(c, "event-flyer")
 }
 
 // HandleFCYDocumentUploadURL handles POST /api/v1/fcy-document/upload-url.
@@ -505,6 +521,9 @@ func buildScopedKey(keyspace, userID, ext string) (string, string, error) {
 	case "group-avatar":
 		return fmt.Sprintf("users/%s/group-avatars/%s.%s", userID, uuid.NewString(), ext),
 			"group-avatar." + ext, nil
+	case "event-flyer":
+		return fmt.Sprintf("users/%s/event-flyers/%s.%s", userID, uuid.NewString(), ext),
+			"event-flyer." + ext, nil
 	default:
 		return "", "", errors.New("unknown keyspace: " + keyspace)
 	}

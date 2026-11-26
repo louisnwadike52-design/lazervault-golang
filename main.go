@@ -587,7 +587,7 @@ func main() {
 				"ALL file uploads (escrow, invoice, chat media, profile pictures) will fail. " +
 				"Set it to the prod upstream (1xxxx offset).")
 	}
-	log.Info().Str("storage_base_url", storageBaseURL).Msg("✅ Storage proxy registered (POST /api/v1/profile-picture/upload-url, POST /api/v1/bank-scan/upload-url, POST /api/v1/chat-media/upload-url, POST /api/v1/invoice/upload-url, POST /api/v1/escrow/upload-url, POST /api/v1/fcy-document/upload-url, POST /api/v1/group-avatar/upload-url)")
+	log.Info().Str("storage_base_url", storageBaseURL).Msg("✅ Storage proxy registered (POST /api/v1/profile-picture/upload-url, POST /api/v1/bank-scan/upload-url, POST /api/v1/chat-media/upload-url, POST /api/v1/invoice/upload-url, POST /api/v1/escrow/upload-url, POST /api/v1/fcy-document/upload-url, POST /api/v1/group-avatar/upload-url, POST /api/v1/event-flyer/upload-url)")
 
 	// Support proxy — user-facing "Contact support" surface. Gives the Flutter
 	// app a JWT-protected route to support-service's chat + tickets API so it
@@ -658,6 +658,18 @@ func main() {
 	// Client-logs next — also before JWT — so pre-login (biometric lock) logs are
 	// accepted anonymously; authenticated logs simply carry a user_id in-body.
 	apiGroup.Use(interceptClientLogs(clientLogsProxy))
+	// PRE-AUTH SUPPORT, also before JWT — and for the same reason as the two
+	// above. The customer who most needs support is the one who cannot sign
+	// in: stuck at the passcode screen, on an email they cannot verify, in a
+	// resumption state that will not resume. Behind the JWT gate their
+	// request is a 401, which is the platform refusing to hear from exactly
+	// the person it has locked out.
+	//
+	// ONE PATH ONLY, matched exactly — not the /v1/support/ prefix, which
+	// stays authenticated. support-service files these on the pre_auth
+	// channel under a sentinel owner, so an unverified caller cannot reach a
+	// real customer's thread, and caps them per claimed address.
+	apiGroup.Use(interceptPreAuthSupport(supportProxy))
 	apiGroup.Use(middleware.JWTAuthMiddleware(), middleware.ImpersonationHTTPGuard())
 	// Immediately after the JWT gate: these routes must not be reachable by a
 	// signed-in user at all, and the log line is more useful with a user_id on
@@ -1377,6 +1389,10 @@ func interceptProfilePictureUploadURL(p *proxy.StorageProxy) gin.HandlerFunc {
 				p.HandleGroupAvatarUploadURL(c)
 				c.Abort()
 				return
+			case "/v1/event-flyer/upload-url":
+				p.HandleEventFlyerUploadURL(c)
+				c.Abort()
+				return
 			}
 		}
 		c.Next()
@@ -1537,9 +1553,48 @@ func interceptRecipients(mux *runtime.ServeMux) gin.HandlerFunc {
 // as interceptUnifiedSearch — the Any("/*path") wildcard would otherwise claim
 // these paths. JWTAuthMiddleware has already run on the apiGroup, so the caller
 // is authenticated before we forward the token to support-service.
+// interceptPreAuthSupport forwards the ONE unauthenticated support route.
+//
+// Exact-match, never a prefix: everything else under /v1/support/ carries a
+// customer's own tickets and must keep its token. Registered before
+// JWTAuthMiddleware so a locked-out user reaches it at all; support-service
+// applies the guard rails (unverified channel, sentinel owner, per-address
+// cap) because that is where the ticket is actually written.
+func interceptPreAuthSupport(p *proxy.SupportProxy) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if p == nil {
+			c.Next()
+			return
+		}
+		if c.Request.Method == http.MethodPost &&
+			c.Param("path") == "/v1/support/pre-auth/tickets" {
+			p.Handle(c)
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
 func interceptSupport(p *proxy.SupportProxy) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if p != nil && strings.HasPrefix(c.Param("path"), "/v1/support/") {
+		if p == nil {
+			c.Next()
+			return
+		}
+		path := c.Param("path")
+		// The customer's own support surface.
+		if strings.HasPrefix(path, "/v1/support/") {
+			p.Handle(c)
+			c.Abort()
+			return
+		}
+		// THE IN-APP SUPPORT DESK. An admin works tickets from the phone, so a
+		// narrow set of support-service's admin ticket routes has to be
+		// reachable from the app — see proxy.IsSupportDeskPath for which, and
+		// why it is a list rather than a prefix. support-service re-checks the
+		// admin claim on every one, so this decides only what is FORWARDED.
+		if proxy.IsSupportDeskPath(c.Request.Method, path) {
 			p.Handle(c)
 			c.Abort()
 			return
