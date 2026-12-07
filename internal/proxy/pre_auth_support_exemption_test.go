@@ -32,8 +32,17 @@ func TestOnlyThePreAuthSupportPathSkipsAuth(t *testing.T) {
 		body = body[:end]
 	}
 
-	if !strings.Contains(body, `c.Param("path") == "/v1/support/pre-auth/tickets"`) {
-		t.Error("the exemption is no longer an EXACT match on the one path")
+	// All THREE pre-auth routes must stay exempt (create, read-back, reply).
+	// Dropping read-back or reply would quietly leave a locked-out customer
+	// unable to see an agent's answer in the app again.
+	for _, exact := range []string{
+		`path == "/v1/support/pre-auth/tickets"`,
+		`path == "/v1/support/pre-auth/tickets/thread"`,
+		`path == "/v1/support/pre-auth/tickets/reply"`,
+	} {
+		if !strings.Contains(body, exact) {
+			t.Errorf("pre-auth exemption lost its EXACT match on %s", exact)
+		}
 	}
 	if strings.Contains(body, "HasPrefix") {
 		t.Error("the exemption matches a PREFIX — every authenticated support " +

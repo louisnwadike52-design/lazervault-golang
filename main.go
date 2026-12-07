@@ -1553,7 +1553,8 @@ func interceptRecipients(mux *runtime.ServeMux) gin.HandlerFunc {
 // as interceptUnifiedSearch — the Any("/*path") wildcard would otherwise claim
 // these paths. JWTAuthMiddleware has already run on the apiGroup, so the caller
 // is authenticated before we forward the token to support-service.
-// interceptPreAuthSupport forwards the ONE unauthenticated support route.
+// interceptPreAuthSupport forwards the pre-auth support routes (create,
+// read-back, reply) — the only unauthenticated ones under /v1/support/.
 //
 // Exact-match, never a prefix: everything else under /v1/support/ carries a
 // customer's own tickets and must keep its token. Registered before
@@ -1566,8 +1567,17 @@ func interceptPreAuthSupport(p *proxy.SupportProxy) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		if c.Request.Method == http.MethodPost &&
-			c.Param("path") == "/v1/support/pre-auth/tickets" {
+		// THREE exact routes, never a prefix: create the thread, read it back,
+		// and reply to it. All three are safe unauthenticated because the
+		// read/reply pair carry a CAPABILITY TOKEN that is the key to that one
+		// thread; everything else under /v1/support/ is a signed-in customer's
+		// own tickets and must keep its JWT.
+		path := c.Param("path")
+		m := c.Request.Method
+		preAuth := (m == http.MethodPost && path == "/v1/support/pre-auth/tickets") ||
+			(m == http.MethodGet && path == "/v1/support/pre-auth/tickets/thread") ||
+			(m == http.MethodPost && path == "/v1/support/pre-auth/tickets/reply")
+		if preAuth {
 			p.Handle(c)
 			c.Abort()
 			return
