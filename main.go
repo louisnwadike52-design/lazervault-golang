@@ -670,6 +670,9 @@ func main() {
 	// channel under a sentinel owner, so an unverified caller cannot reach a
 	// real customer's thread, and caps them per claimed address.
 	apiGroup.Use(interceptPreAuthSupport(supportProxy))
+	// The Brevo delivery/bounce webhook also carries no user token, so it too
+	// forwards before the JWT gate — secret-gated and correlated at the service.
+	apiGroup.Use(interceptEmailDeliveryWebhook(supportProxy))
 	apiGroup.Use(middleware.JWTAuthMiddleware(), middleware.ImpersonationHTTPGuard())
 	// Immediately after the JWT gate: these routes must not be reachable by a
 	// signed-in user at all, and the log line is more useful with a user_id on
@@ -1578,6 +1581,29 @@ func interceptPreAuthSupport(p *proxy.SupportProxy) gin.HandlerFunc {
 			(m == http.MethodGet && path == "/v1/support/pre-auth/tickets/thread") ||
 			(m == http.MethodPost && path == "/v1/support/pre-auth/tickets/reply")
 		if preAuth {
+			p.Handle(c)
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+// interceptEmailDeliveryWebhook forwards the Brevo email delivery/bounce webhook
+// (/v1/support/email/delivery) to support-service BEFORE the JWT gate — the
+// provider carries no user token. It is safe unauthenticated HERE because
+// support-service validates its own ?token= shared secret (fail-closed) and
+// correlates only by the message id we stamped at send; this gateway trusts it
+// with nothing. EXACT match, never a prefix: every other /v1/support/ route is a
+// signed-in customer's own tickets and must keep its JWT.
+func interceptEmailDeliveryWebhook(p *proxy.SupportProxy) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if p == nil {
+			c.Next()
+			return
+		}
+		if c.Request.Method == http.MethodPost &&
+			c.Param("path") == "/v1/support/email/delivery" {
 			p.Handle(c)
 			c.Abort()
 			return
