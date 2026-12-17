@@ -6,17 +6,20 @@ import (
 	"testing"
 )
 
-// THE EMAIL DELIVERY WEBHOOK IS THE ONLY OTHER SUPPORT ROUTE THAT MAY SKIP JWT.
+// THE EMAIL DELIVERY WEBHOOKS ARE THE ONLY OTHER SUPPORT ROUTES THAT MAY SKIP JWT.
 //
-// Brevo posts delivery/bounce receipts with no user token, so this one route
-// forwards before the gate. It is safe only because support-service checks its
-// own ?token= secret and correlates by the message id we stamped — so this guard
-// pins the two things that keep it safe: an EXACT path (never a prefix, which
-// would expose signed-in customers' support routes with no token), and
-// registration BEFORE the JWT middleware (or the provider gets a 401 and no
-// receipt ever lands).
+// Brevo and Resend post delivery/bounce receipts with no user token, so these
+// two exact routes forward before the gate. They are safe only because
+// support-service checks its own ?token= secret and correlates by the message id
+// we stamped — so this guard pins the two things that keep it safe: EXACT paths
+// (never a prefix, which would expose signed-in customers' support routes with
+// no token), and registration BEFORE the JWT middleware (or the provider gets a
+// 401 and no receipt ever lands). The Resend path is the one that actually fires
+// today (EMAIL_PROVIDER=resend); it was missing from the exemption, so every
+// Resend delivery/bounce callback was 401'd and no reply ever advanced past
+// "sent".
 //
-// Source-level because both mistakes are a one-character edit that no unit test
+// Source-level because each mistake is a one-character edit that no unit test
 // reachable here would catch.
 func TestEmailDeliveryWebhookExemptionIsExactAndPreJWT(t *testing.T) {
 	src, err := os.ReadFile("../../main.go")
@@ -35,8 +38,12 @@ func TestEmailDeliveryWebhookExemptionIsExactAndPreJWT(t *testing.T) {
 		body = body[:end]
 	}
 
-	if !strings.Contains(body, `c.Param("path") == "/v1/support/email/delivery"`) {
-		t.Error("the webhook exemption lost its EXACT match on /v1/support/email/delivery")
+	if !strings.Contains(body, `path == "/v1/support/email/delivery"`) {
+		t.Error("the webhook exemption lost its EXACT match on /v1/support/email/delivery (Brevo)")
+	}
+	if !strings.Contains(body, `path == "/v1/support/email/resend-delivery"`) {
+		t.Error("the webhook exemption lost its EXACT match on /v1/support/email/resend-delivery " +
+			"(Resend — the active provider; without it every delivery receipt is 401'd)")
 	}
 	if strings.Contains(body, "HasPrefix") {
 		t.Error("the webhook exemption matches a PREFIX — every authenticated " +

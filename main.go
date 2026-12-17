@@ -1589,12 +1589,15 @@ func interceptPreAuthSupport(p *proxy.SupportProxy) gin.HandlerFunc {
 	}
 }
 
-// interceptEmailDeliveryWebhook forwards the Brevo email delivery/bounce webhook
-// (/v1/support/email/delivery) to support-service BEFORE the JWT gate — the
-// provider carries no user token. It is safe unauthenticated HERE because
-// support-service validates its own ?token= shared secret (fail-closed) and
-// correlates only by the message id we stamped at send; this gateway trusts it
-// with nothing. EXACT match, never a prefix: every other /v1/support/ route is a
+// interceptEmailDeliveryWebhook forwards an email delivery/bounce webhook to
+// support-service BEFORE the JWT gate — the provider carries no user token.
+// Two providers, two shapes, two exact paths: Brevo posts to
+// /v1/support/email/delivery and Resend to /v1/support/email/resend-delivery
+// (the active provider is Resend; both stay wired so a provider switch needs no
+// gateway change). It is safe unauthenticated HERE because support-service
+// validates its own ?token= shared secret (fail-closed) and correlates only by
+// the message id we stamped at send; this gateway trusts it with nothing. EXACT
+// match on each path, never a prefix: every other /v1/support/ route is a
 // signed-in customer's own tickets and must keep its JWT.
 func interceptEmailDeliveryWebhook(p *proxy.SupportProxy) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -1602,8 +1605,10 @@ func interceptEmailDeliveryWebhook(p *proxy.SupportProxy) gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		path := c.Param("path")
 		if c.Request.Method == http.MethodPost &&
-			c.Param("path") == "/v1/support/email/delivery" {
+			(path == "/v1/support/email/delivery" ||
+				path == "/v1/support/email/resend-delivery") {
 			p.Handle(c)
 			c.Abort()
 			return
